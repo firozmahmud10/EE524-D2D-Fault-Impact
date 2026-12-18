@@ -1,0 +1,738 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,calc}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{wsucrimson}{HTML}{981E32}
+\newcommand{\RQ}[1]{\textbf{\color{wsucrimson}#1}}
+\newcommand{\ceil}[1]{\lceil #1 \rceil}
+
+\begin{document}
+
+\title{Architectural Impact of Die-to-Die Interconnect Faults and Repair on CPU--Cache Chiplet Systems}
+
+\author{\IEEEauthorblockN{Md Firoz Mahmud}
+\IEEEauthorblockA{School of Electrical Engineering and Computer Science\\
+Washington State University, Pullman, WA, USA\\
+EE524 Advanced Computer Architecture -- Final Project Report, Fall 2026}}
+
+\maketitle
+
+\begin{abstract}
+When the L2 cache of a processor sits on a separate die, every L1 miss crosses
+a die-to-die (D2D) link built from thousands of fine-pitch bumps. Bonding
+defects break some of these bumps. A spare-lane repair either restores the
+broken lanes, possibly adding delay to every crossing, or, when the spares run
+out, switches off a lane group and leaves a narrower link. This report
+measures what these two outcomes cost a processor. Using gem5, I model an
+out-of-order Arm core and its L1 caches on a compute die, a 256\,KB L2 on a
+cache die, and a link whose width $W$ and added latency $L$ are set by a
+fault-to-link mapping. Across twelve programs (microbenchmarks, MiBench and
+PARSEC) and 174 simulations, every added cycle of repair latency costs up to
+7.7\% in run time, while halving the link width costs less than 0.7\% for every
+program. Clustered defects, which a spare-based rule cannot repair, mostly
+reduce the width from 64 to 52 or 40\,B/cycle; because a 64-byte line needs the
+same two link beats at any width from 32 to 63\,B/cycle, they cost almost
+nothing, whereas randomly scattered faults are repaired and pay the full latency
+penalty. The two costs add: $s(W,L)\approx s(W)+s(L)$ within 0.1 percentage
+point. A repair scheme for this link should therefore add no cycle to the path;
+if it must, disabling the damaged lane group is the cheaper choice for a single
+core. Sharing changes the balance: with four cores on one link the traffic
+grows about fourfold and lost width hurts from 16\,B/cycle down, while the
+cluster outcomes still cost at most 1.3\%; with eight cores the link saturates
+for the link-hungry kernels, halving its width costs them up to 11\%, and the
+cost of added latency shrinks, while the PARSEC application \texttt{canneal}
+stays within 2.1\% down to 8\,B/cycle. The
+right repair trade-off therefore depends on how many cores share the link.
+\end{abstract}
+
+\section{Introduction}
+Chiplet and 3D-stacked designs split a processor across dies. AMD's 3D V-Cache,
+for example, hybrid-bonds a 64\,MB SRAM die onto the core die~\cite{wuu2022vcache}.
+The D2D interface consists of many bumps, each carrying one signal lane.
+Hybrid-bonding defects such as voids, particles and misalignment break bumps,
+often in clusters~\cite{bhoumik2026dart,chen2025yap}. Repair schemes shift the
+signals of broken lanes onto spare lanes; UCIe-A, for instance, provides one
+spare per 16 data lanes~\cite{sharma2022ucie,bhoumik2026dart}. If a lane group
+has more faults than spares, its lanes cannot be restored.
+
+Repair schemes are usually judged by repairability and area~\cite{bhoumik2026dart,chen2019afts},
+and architecture studies of chiplet links assume that every lane
+works~\cite{aligholipour2026dice}. Neither tells a designer what a repaired or
+partly disabled link costs the processor behind it. This project connects the
+two: a fault pattern is mapped to a link width $W$ and an added latency $L$,
+and gem5~\cite{lowepower2020gem5} measures the resulting slowdown. The study
+answers three questions:
+\begin{itemize}
+\item \RQ{RQ1:} How do added link latency and lost link width \emph{each}
+change L1-miss latency, IPC and run time of programs with different memory
+behavior?
+\item \RQ{RQ2:} For representative fault patterns, which outcome costs more:
+repaired lanes with extra delay, or a narrower link?
+\item \RQ{RQ3:} Which combinations of $W$ and $L$ keep the slowdown within a
+5\% budget?
+\end{itemize}
+Because a single core leaves the link mostly idle, I also ask how these
+answers change when four or eight cores share one link.
+The contributions are: (1)~a gem5 link model whose two knobs are validated
+cycle-exactly against hand-derived timing; (2)~a sweep of 174 single-core simulations over
+twelve programs, including five PARSEC applications~\cite{bienia2008parsec};
+(3)~the finding that, for one core, repair delay dominates lost width and that
+the two costs add; and (4)~a multi-core experiment with one, four and eight cores
+on one shared link, which shows where the balance between latency and width
+shifts.
+
+\section{Background and Related Work}
+
+\subsection{Die-to-die interconnects and where they fail}
+Fig.~\ref{fig:d2d} shows the two common ways to join chiplets. In
+\emph{2.5D integration} the dies sit side by side on a shared interposer;
+each die connects to the interposer through an array of solder
+\emph{microbumps}, and wires in the interposer carry the signals from one
+die's bumps to the other's, at bump pitches of tens of
+micrometers~\cite{sharma2022ucie}. In \emph{3D integration} one die is stacked
+directly on the other. With \emph{hybrid bonding}, copper pads embedded in the
+dielectric surface of each die are pressed together and annealed, so that the
+pads fuse into Cu--Cu bonds and the dielectric layers bond around them. No
+solder and no redistribution layer is needed, so the pitch shrinks to
+10\,$\mu$m and below~\cite{bhoumik2026dart}; AMD's 3D V-Cache, for example,
+hybrid-bonds an SRAM die onto the core die~\cite{wuu2022vcache}. In both cases
+each bump or bond carries one signal, called a \emph{lane}, and a link
+consists of hundreds to thousands of lanes in parallel.
+
+The interconnect fails where the two dies meet: at the solder joint of a
+microbump, or at the Cu--Cu interface of a hybrid bond. The most common
+outcome is an \emph{open}: the lane is disconnected, as in the cracked joint
+in Fig.~\ref{fig:d2d}. Opens in hybrid bonding have several causes. Die shift,
+rotation and wafer warpage from thermal-expansion mismatch \emph{misalign} the
+opposing pads and reduce their contact; excessive copper recess after
+polishing, surface roughness and particles from dicing or polishing leave
+\emph{voids} at the interface; and excess copper diffusion or contamination can
+instead \emph{short} neighboring pads~\cite{bhoumik2026dart,chen2025yap}.
+Because warpage is local and a particle splits the bond front into a void
+with a trailing tail, these defects rarely hit a single pad: they break groups
+of neighboring bonds, in clusters or lines~\cite{bhoumik2026dart}. Weak joints
+that pass manufacturing test can also degrade in the field through
+electromigration and thermo-mechanical stress~\cite{bhoumik2026dart}.
+
+Seen from the link, every such defect turns one or more lanes into failed
+lanes, as in the lane map of Fig.~\ref{fig:d2d}, where lanes 3 and 7 of a
+32-lane group are open. What the processor then experiences depends on the
+repair: if spare lanes take over, the link keeps its width but may need extra
+time per crossing; if not, the lanes are lost. This project models only that
+link-level outcome, not the physics of the defect.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.86\textwidth]{fig_d2d.png}
+\caption{Die-to-die interconnects. Left: 2.5D integration, where two chiplets
+connect through microbumps and an interposer, and 3D integration, where they
+are stacked and bonded directly (e.g., hybrid bonding). Each bump or bond
+carries one lane. Right: a cross-section of a failed joint (an \emph{open}
+that disconnects the lane), and its effect on one 32-lane group: lanes 3 and
+7 have failed.}
+\label{fig:d2d}
+\end{figure*}
+
+\subsection{Related work}
+\textbf{Interconnect repair.} UCIe defines lane repair with spare
+lanes~\cite{sharma2022ucie}. DART~\cite{bhoumik2026dart} forms cluster-aware
+repair chains for hybrid bonding and reports repairability and repair-logic
+area; AFTS~\cite{chen2019afts} builds TSV fault-tolerance networks. YAP and
+YAP+~\cite{chen2025yapdac,chen2025yap} model hybrid-bonding yield from defect
+mechanisms. These studies report repairability, area and yield, not
+performance.
+
+\textbf{Chiplet link modeling.} DICE~\cite{aligholipour2026dice} adds
+physical-layer behavior (error correction, retransmission) to gem5 chiplet
+links and sweeps link bandwidth, but it models channel noise, not lane faults,
+repair or width loss. This work fills that gap at the level of the
+microarchitecture: it does not model the physical layer, but it measures how
+the two repair outcomes change cache-miss timing and run time.
+
+\section{Methodology}
+
+\subsection{Modeled system}
+Fig.~\ref{fig:sys} shows the system. A compute die holds an out-of-order Arm
+core (gem5 \texttt{O3\_ARM\_v7a\_3}, 1.7\,GHz, 40-entry ROB) with private 64\,KB
+L1 instruction and data caches. A cache die holds a 256\,KB, 16-way L2 with a
+stride prefetcher. DRAM is DDR3-1600 with two channels. Table~\ref{tab:cfg}
+lists the parameters. These are selected experimental parameters, not a
+calibrated model of a product. All simulations use gem5 v25.1 in
+syscall-emulation (SE) mode with static AArch64 binaries.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  die/.style={draw=wsucrimson, thick, rounded corners=2pt, fill=wsucrimson!6,
+              font=\scriptsize, align=center, minimum height=8mm, inner sep=2pt},
+  st/.style={draw=gray!70!black, rounded corners=2pt, fill=white,
+              font=\scriptsize, align=center, minimum height=6.5mm, inner sep=2pt},
+  arr/.style={-{Latex[length=1.5mm]}, thick, gray!70!black}]
+\node[die, text width=17mm] (cd) at (0,0) {\textbf{Compute die}\\O3 core + L1I/L1D};
+\node[die, text width=15mm] (kd) at (4.3,0) {\textbf{Cache die}\\L2 (256\,KB)};
+\node[st, text width=9mm] (dr) at (6.65,0) {DRAM};
+\draw[{Latex[length=1.5mm]}-{Latex[length=1.5mm]}, very thick, wsucrimson]
+  (cd.east) -- node[above, font=\scriptsize, text=black] {D2D link}
+  node[below, font=\scriptsize, text=black] {$W$, $3{+}L$ cycles} (kd.west);
+\draw[arr] (kd.east) -- (dr.west);
+\node[st, text width=12mm] (f) at (-0.55,-1.45) {Fault\\pattern};
+\node[st, text width=13mm] (r) at (1.4,-1.45) {Repair\\rule};
+\node[st, text width=14mm] (c) at (3.45,-1.45) {Link config\\$(W,\,L)$};
+\node[st, text width=14mm] (g) at (5.6,-1.45) {gem5 run:\\miss latency,\\IPC, time};
+\draw[arr] (f) -- (r); \draw[arr] (r) -- (c); \draw[arr] (c) -- (g);
+\node[font=\tiny, align=center, text=gray!40!black] at (1.4,-2.12)
+  {repaired $\rightarrow +L$; group disabled $\rightarrow$ smaller $W$};
+\end{tikzpicture}
+\caption{Top: modeled system; the L1--L2 connection is the D2D link. Bottom:
+a fault pattern becomes a link setting $(W, L)$, which gem5 then simulates.}
+\label{fig:sys}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Simulated system}
+\label{tab:cfg}
+\footnotesize
+\begin{tabular}{@{}ll@{}}
+\toprule
+Core & Arm O3 (\texttt{O3\_ARM\_v7a\_3}), 1.7\,GHz, 40-entry ROB \\
+L1I / L1D & 64\,KB 2-way each; L1D 6 MSHRs, 2-cycle hit \\
+L2 (cache die) & 256\,KB 16-way, 12-cycle tag/data, stride prefetcher \\
+Memory & DDR3-1600, 2 channels, 2\,GB \\
+Monolithic link & 1 cycle per crossing, 64\,B/cycle \\
+Healthy D2D link & $+3$ cycles per crossing, $W=64$\,B/cycle \\
+Faulty D2D link & $+3{+}L$ cycles per crossing, $W\le 64$\,B/cycle \\
+Cores & 1 (main study); 1, 4, 8 sharing one link (Sec.~\ref{sec:mcmethod}) \\
+Simulator & gem5 v25.1, SE mode, static AArch64 binaries \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Link model}
+The L1--L2 coherent crossbar of the cluster plays the role of the D2D link.
+Two of its parameters are the knobs of this study. The \emph{latency}
+parameters (\texttt{frontend\_latency} for requests, \texttt{response\_latency}
+for responses) are set to $1+3+L$ cycles: one on-die cycle, three cycles for a
+healthy D2D crossing (an assumption) and $L$ cycles of repair delay, applied in
+each direction. The \emph{width} parameter sets $W$, the bytes the link moves
+per cycle. In gem5's crossbar a packet occupies its layer for one header cycle
+plus $\ceil{64/W}$ data cycles per 64-byte line, while the latency is
+pipelined and does not occupy the layer. The two knobs are therefore
+independent:
+\begin{equation}
+t_\mathrm{miss}(L) = t_0 + 2L, \qquad
+t_\mathrm{busy}(W) = 1 + \ceil{64/W},
+\label{eq:timing}
+\end{equation}
+where $t_0$ is the healthy-link miss latency and the factor 2 counts the
+request and the response crossing.
+
+\subsection{Fault-to-link mapping}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=4.2mm,y=4.6mm,
+  ok/.style={draw=gray!60, fill=white, minimum size=3.8mm, inner sep=0, font=\tiny},
+  sp/.style={draw=gray!70, fill=gray!15, minimum size=3.8mm, inner sep=0, font=\tiny},
+  used/.style={draw=green!50!black, fill=green!45!black, text=white, minimum size=3.8mm, inner sep=0, font=\tiny\bfseries},
+  sh/.style={draw=orange!70, fill=orange!20, minimum size=3.8mm, inner sep=0, font=\tiny},
+  bad/.style={draw=red!70!black, fill=red!70!black, text=white, minimum size=3.8mm, inner sep=0, font=\tiny\bfseries},
+  off/.style={draw=gray!35, fill=gray!25, text=gray!60, minimum size=3.8mm, inner sep=0, font=\tiny}]
+\foreach \lab/\sty [count=\i] in {S/sp,0/ok,1/ok,2/ok,3/ok,4/ok,5/ok,6/ok,7/ok,8/ok,9/ok,10/ok,11/ok,S/sp}
+  \node[\sty] at (\i,0) {\lab};
+\node[anchor=west, font=\scriptsize] at (15.2,0) {healthy group};
+\foreach \lab/\sty [count=\i] in {S/used,$\leftarrow$/sh,$\leftarrow$/sh,$\leftarrow$/sh,$\times$/bad,4/ok,5/ok,6/ok,$\times$/bad,$\rightarrow$/sh,$\rightarrow$/sh,$\rightarrow$/sh,$\rightarrow$/sh,S/used}
+  \node[\sty] at (\i,-1.6) {\lab};
+\node[anchor=west, font=\scriptsize, align=left] at (15.2,-1.6) {2 opens: shift to\\both spares $\rightarrow$ $+L$};
+\foreach \lab/\sty [count=\i] in {S/off,0/off,1/off,2/off,$\times$/bad,4/off,5/off,$\times$/bad,7/off,8/off,$\times$/bad,10/off,11/off,S/off}
+  \node[\sty] at (\i,-3.2) {\lab};
+\node[anchor=west, font=\scriptsize, align=left] at (15.2,-3.2) {3 opens, 2 spares:\\group off $\rightarrow$ $W-4$};
+\end{tikzpicture}
+\caption{Repair rule for one lane group (12 of its 32 data lanes shown; S:
+spare lane). Signals shift away from failed lanes toward the spares at the two
+ends, as in UCIe-A. Two failures are repaired, possibly adding delay $L$; a
+third failure exceeds the spares and the group is switched off.}
+\label{fig:repair}
+\end{figure}
+
+A Monte Carlo script maps bump faults to $(W, L)$. The link has 16 lane groups;
+each group is one row of 32 data bumps and 2 spare bumps (spare ratio 1:16,
+UCIe-A-like). Each data lane carries one bit per cycle, so a group provides
+4\,B/cycle and the healthy link $W=64$\,B/cycle. A group with at most as many
+faulty data bumps as healthy spares is repaired; otherwise it is disabled
+(Fig.~\ref{fig:repair}).
+Following the proposal, I assume that the link keeps running on the surviving
+groups, and that all groups share the timing of the slowest repaired path, so
+$L>0$ if any group was repaired. Two representative patterns are generated,
+10{,}000 links each: \emph{random} faults, where every bump fails independently
+with $p=10^{-3}$, and \emph{clustered} defects, where a Poisson number of
+clusters (mean 1) each break a $3\times3$ block of bumps. These parameters are
+illustrative, not measured on a real chip; the repair delay $L$ is swept
+rather than assumed.
+
+\subsection{Workloads and measurement}
+Table~\ref{tab:wl} lists the twelve programs. Three microbenchmarks bound the
+behavior: \texttt{pchase} follows a chain of dependent pointers in an
+L2-resident 128\,KB footprint, so misses cannot overlap; \texttt{triad}
+streams $a=b+s\cdot c$ (STREAM~\cite{mccalpin1995stream}) from the L2
+(\texttt{triadL2}) or from DRAM (\texttt{triadMem}). Four MiBench
+programs~\cite{guthaus2001mibench} have small inputs; \texttt{sha},
+\texttt{bitcount} and \texttt{dijkstra} are L1-resident and serve as controls.
+Five PARSEC~3.0 programs~\cite{bienia2008parsec} represent realistic,
+data-heavy applications. They are built as static, single-threaded AArch64
+binaries. A small hooks library turns PARSEC's region-of-interest (ROI) markers
+into gem5 \texttt{m5\_exit} instructions; a fast atomic CPU runs the setup
+phase, gem5 switches to the O3 core at the ROI, and measurement starts there.
+Two inputs are substituted: \texttt{canneal} uses a synthetic 20{,}000-element
+netlist because the official input was not available, and
+\texttt{fluidanimate} uses the \emph{simdev} input.
+
+Every run follows the same rule: skip setup, warm the caches, then measure.
+Statistics are reset after the warm-up. Programs with long run times are
+measured for 10\,M instructions; the short kernels are measured to completion
+(Table~\ref{tab:wl}). A program executes the same instructions under every link
+setting, so the \emph{slowdown} is the relative increase in simulated time
+over the healthy chiplet ($W=64$, $L=0$) of the same program. In total, 174
+simulations were run: a baseline (monolithic and healthy chiplet), a width
+sweep ($W=64\ldots4$), a latency sweep ($L=0\ldots16$) for all programs, the
+full $5\times6$ grid of $(W,L)$ for the two most sensitive programs, and
+$W=52$ and $W=40$ for \texttt{pchase}.
+
+\begin{table}[t]
+\centering
+\caption{Workloads, sorted by L1D misses per 1000 instructions (MPKI) on the
+healthy chiplet}
+\label{tab:wl}
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}llrrl@{}}
+\toprule
+Program & Suite & MPKI & IPC & Measured window \\
+\midrule
+pchase & micro & 249.5 & 0.15 & 1.1\,M (to end) \\
+triadMem & micro & 53.6 & 0.36 & 3\,M after 6\,M warm-up \\
+triadL2 & micro & 53.1 & 0.53 & 2.3\,M (to end) \\
+canneal & PARSEC & 27.4 & 0.22 & ROI, 10\,M \\
+qsort & MiBench & 5.8 & 1.08 & 10\,M \\
+streamcluster & PARSEC & 3.5 & 0.96 & ROI, 10\,M \\
+fluidanimate & PARSEC & 2.0 & 0.60 & ROI, 10\,M \\
+blackscholes & PARSEC & 1.5 & 0.53 & ROI, 10\,M \\
+dijkstra & MiBench & 0.2 & 1.65 & 10\,M \\
+swaptions & PARSEC & 0.1 & 0.91 & ROI, 10\,M \\
+sha & MiBench & 0.0 & 1.11 & 9.5\,M (to end) \\
+bitcount & MiBench & 0.0 & 1.93 & 10\,M \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Multi-core extension}
+\label{sec:mcmethod}
+In gem5's coherent crossbar each upstream port has its own response layer, so
+simply adding cores to the cluster would give every core a private return path
+and the cores would never compete for lanes. The multi-core model therefore
+joins the cores' L1 caches with an on-die crossbar (1 cycle, 64\,B/cycle) and
+places the D2D link as a separate crossbar stage with a \emph{single} upstream
+port in front of the L2, so that all requests and all returned lines share one
+set of lanes of width $W$ and the same crossing delay $3+L$. The shared L2
+keeps 256\,KB per core (1\,MB for four cores, 2\,MB for eight). Each core runs
+its own copy of the program (multiprogrammed SE mode). Each run warms up on
+core~0 and then measures until core~0 commits a fixed window (\texttt{pchase}:
+800\,K, \texttt{triadL2}: 1.5\,M, \texttt{canneal}: 5\,M instructions after its
+ROI), so all copies stay active during the measurement. All three programs
+were run with one, four and eight cores, each at $W\in\{64,32,16,8,4\}$ and
+$L\in\{0,1,2,4\}$ (72 runs).
+
+\section{Validation}
+Before trusting any sweep, both knobs were checked against
+Eq.~(\ref{eq:timing}) (Fig.~\ref{fig:val}). For \texttt{pchase}, whose misses
+are strictly serialized, the measured average L1D miss latency is 24.1, 26.1,
+28.1, 32.0, 40.0 and 56.0 cycles for $L=0,1,2,4,8,16$, i.e., $24+2L$ to within
+0.1 cycle. The link's response layer is busy 2.00, 3.00, 5.00, 9.00 and 17.00
+cycles per returned line for $W=64,32,16,8,4$, exactly $1+64/W$. Changing $L$
+leaves the busy time at 2.00 cycles per line, confirming that latency does not
+occupy the link. The monolithic system has an 18.1-cycle miss latency, six
+cycles less than the healthy chiplet, which matches the $2\times3$ cycles of the
+two healthy crossings. Finally, the L1-resident controls (\texttt{sha},
+\texttt{bitcount}, \texttt{dijkstra}) change by less than 1\% at every $W$ and
+$L$, so the model does not invent slowdowns. All 174 runs completed.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_validation.pdf}
+\caption{Validation of the link model. (a)~L1D miss latency follows
+$24+2L$. (b)~Link busy cycles per 64-byte line follow $1+64/W$ (bars:
+measured; marks: model).}
+\label{fig:val}
+\end{figure}
+
+\section{Results}
+
+\subsection{RQ1: added latency}
+Slowdown grows linearly with $L$ for every program: for \texttt{pchase} the
+slowdown per cycle is 7.66, 7.67, 7.65, 7.66 and 7.66\% at $L=1,2,4,8,16$, and
+for \texttt{triadL2} 3.74--3.75\%. The reason is that every L1 miss gains
+exactly $2L$ cycles and the number of misses does not depend on $L$.
+Fig.~\ref{fig:lat} therefore summarizes each program by its slowdown per added
+cycle. The cost follows the miss rate: 7.7\% for \texttt{pchase}, 3.7\% for
+\texttt{triadL2}, about 1.1\% for \texttt{triadMem} and \texttt{canneal}, 0.86\%
+for \texttt{qsort} and 0.60\% for \texttt{streamcluster}; the remaining
+programs pay at most 0.13\%. \texttt{triadMem} has the same MPKI as
+\texttt{triadL2} but pays far less per cycle, because most of its misses also
+wait for DRAM, so the link delay is a smaller part of each miss. The PARSEC
+applications sit between the microbenchmarks and MiBench. One extra cycle
+already breaks the 5\% budget for \texttt{pchase}; \texttt{triadL2} tolerates
+one cycle, and \texttt{canneal} four.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_latency.pdf}
+\caption{Slowdown per added cycle of repair latency ($W=64$; slowdown at
+$L=16$ divided by 16, the cost being linear in $L$).}
+\label{fig:lat}
+\end{figure}
+
+\subsection{RQ1: lost width}
+Width matters much less (Fig.~\ref{fig:wid}). At half width ($W=32$) every
+program slows down by less than 0.7\%. Only below 16\,B/cycle do the
+link-heavy kernels suffer: \texttt{pchase} loses 3.8\% at $W=16$, 19.1\% at
+$W=8$ and 49.7\% at $W=4$; \texttt{triadL2} and \texttt{triadMem} reach 15.0\%
+and 10.2\% at $W=4$. All PARSEC programs stay within 5\% even at 4\,B/cycle
+(\texttt{canneal}: 4.0\%). Two effects explain this. First, a single core keeps
+few misses in flight (its L1D has six MSHRs), so the link is mostly idle: at
+full width it is busy at most 7.7\% of the time (\texttt{pchase}), and at
+8\,B/cycle at most 29\%. Second, the first extra transfer cycles overlap with
+the rest of the response path: \texttt{pchase}'s miss latency stays at
+24.1 cycles at $W=32$ and grows only when a line needs more than about four
+link cycles (25.1 at $W=16$, 29.0 at $W=8$, 37.0 at $W=4$).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_width.pdf}
+\caption{Slowdown versus link width at $L=0$ (solid: microbenchmarks; dashed:
+PARSEC and MiBench). Programs not shown stay below 0.7\%.}
+\label{fig:wid}
+\end{figure}
+
+\subsection{RQ2: representative fault patterns}
+Table~\ref{tab:fault} shows what the two fault patterns do to the link.
+Random faults are scattered, so a group almost never collects more than two:
+60.4\% of links have no faulty data bump and the other 39.6\% are repaired,
+paying latency $L$ but keeping full width. Clusters are the opposite: a
+$3\times3$ block puts three faults into each of the three rows it hits, more
+than the two spares, so it is \emph{never} repaired and instead disables three
+groups. 38.0\% of links end at $W=52$ and 13.7\% at $W=40$ (two clusters); only
+0.13\% fall to 16\,B/cycle or less. Without the ability to disable groups,
+62.6\% of the clustered links would fail outright.
+
+\begin{table}[t]
+\centering
+\caption{Link outcomes of 10{,}000 simulated links per pattern (random: $p=10^{-3}$ per bump; clusters: Poisson, mean 1 per link)}
+\label{tab:fault}
+\footnotesize
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Outcome & Random faults & $3\times3$ clusters \\
+\midrule
+No fault ($W=64$, $L=0$) & 60.4\% & 37.4\% \\
+Repaired ($W=64$, $L>0$) & 39.6\% & 0\% \\
+$W=52$ & 0\% & 38.0\% \\
+$W=48$ or 44 & 0\% & 4.9\% \\
+$W=40$ & 0\% & 13.7\% \\
+$W\le 36$ & 0\% & 6.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Fig.~\ref{fig:rq2} compares the outcomes. The clustered outcome costs at most
+0.6\% (\texttt{triadMem}) and 0.0\% for \texttt{pchase}, which was simulated
+at $W=52$ directly. The repaired outcome with only one extra cycle costs up to
+7.7\%, and with two cycles up to 15.3\%. The reason for the near-zero cluster
+cost is the quantization in Eq.~(\ref{eq:timing}): a 64-byte line needs
+$\ceil{64/W}=2$ data beats for every $W$ from 32 to 63, so $W=52$ and $W=40$
+behave exactly like $W=32$. The simulations confirm this: the link is busy
+3.00 cycles per line at $W=52$, 40 and 32 alike, and the three widths give the
+same run time for \texttt{pchase}. For the other programs Fig.~\ref{fig:rq2}
+therefore uses their $W=32$ runs. The defect that a spare-based rule cannot
+repair is thus the cheap one for performance, while the faults that are
+``successfully'' repaired pay the full latency cost.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_rq2.pdf}
+\caption{RQ2: cost of the two fault outcomes. Cluster bars use $W=52$ for
+\texttt{pchase} and the cycle-identical $W=32$ runs for the other programs.
+Dotted line: 5\% budget.}
+\label{fig:rq2}
+\end{figure}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_mc.pdf}
+\caption{One, four and eight cores sharing one D2D link (slowdown = time for
+core~0 to commit its window, relative to the healthy link with the same core
+count). (a)--(c)~Lost width at
+$L=0$; dotted line: 5\% budget. (d)~Cost per added repair cycle, measured at
+$L=4$; the eight-core \texttt{pchase} value is $-0.9$\%/cycle (shown as 0).}
+\label{fig:mc}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{One, four and eight cores on one shared D2D link: link busy time and
+slowdown. Multi-core slowdowns are given as core-0 time / total throughput.}
+\label{tab:mc}
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lrrrrrrrrr@{}}
+\toprule
+& \multicolumn{3}{c}{pchase} & \multicolumn{3}{c}{triadL2} & \multicolumn{3}{c}{canneal} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(l){8-10}
+Link setting & 1 core & 4 cores & 8 cores & 1 core & 4 cores & 8 cores & 1 core & 4 cores & 8 cores \\
+\midrule
+Link busy ($W{=}64$, $L{=}0$) & 7.7\% & 29.7\% & 40.0\% & 5.7\% & 22.1\% & 39.6\% & 1.2\% & 5.0\% & 9.2\% \\
+Miss latency (cycles) & 24.0 & 24.9 & 37.2 & 19.0 & 18.9 & 22.6 & 125.3 & 120.6 & 135.8 \\
+\midrule
+$W=32$ & 0.0\% & $-0.5$ / $-1.3$\% & 11.0 / 3.5\% & 0.0\% & 1.3 / 0.8\% & 2.6 / 1.0\% & 0.1\% & 0.0 / 0.0\% & $-1.6$ / 0.0\% \\
+$W=16$ & 3.8\% & 10.8 / $-1.9$\% & 50.0 / 45.1\% & 0.0\% & 1.8 / 4.5\% & 42.2 / 43.3\% & 0.4\% & 0.3 / 0.0\% & 1.2 / 0.5\% \\
+$W=8$ & 19.1\% & 43.7 / 51.5\% & 152.6 / 147.9\% & 0.9\% & 21.1 / 22.2\% & 122.0 / 119.1\% & 1.2\% & 1.8 / 1.8\% & 1.9 / 2.1\% \\
+$W=4$ & 49.9\% & 162.4 / 159.3\% & 336.2 / 310.3\% & 15.1\% & 103.4 / 108.9\% & 267.7 / 273.5\% & 4.0\% & 8.6 / 7.7\% & 11.8 / 11.8\% \\
+\midrule
+$L=1$ & 7.7\% & 0.2 / 2.7\% & 0.0 / 9.2\% & 3.8\% & 3.7 / 5.1\% & 1.9 / $-0.2$\% & 1.1\% & 1.1 / 0.9\% & 0.5 / 0.5\% \\
+$L=2$ & 15.4\% & 7.1 / 3.4\% & 10.9 / 6.3\% & 7.5\% & 8.6 / 10.0\% & 5.5 / 3.8\% & 2.3\% & 2.1 / 1.8\% & 2.4 / 2.6\% \\
+$L=4$ & 30.7\% & 32.5 / 21.4\% & $-3.5$ / 0.0\% & 15.1\% & 16.1 / 17.4\% & 10.0 / 8.8\% & 4.5\% & 7.0 / 8.2\% & 4.7 / 4.7\% \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{RQ3: combined limits}
+A real link may have both a cluster and a repaired fault. Fig.~\ref{fig:rq3}
+shows the full grid of $W\times L$ for the two most sensitive programs; every
+cell is a separate simulation. The two costs add: \texttt{pchase} at $W=16$,
+$L=1$ slows down by 11.5\%, which is 3.8\% (width alone) plus 7.7\% (latency
+alone), and over all 60 cells $s(W,L)$ differs from $s(W,0)+s(64,L)$ by at most
+0.08 percentage point. This is expected from the validation: latency does not
+occupy the link, so the two effects do not interact. The design rule is
+therefore simply $s(W)+s(L)\le 5\%$. Within that budget, \texttt{pchase}
+tolerates no repair delay at all and needs $W\ge16$; \texttt{triadL2} tolerates
+$L\le1$ with $W\ge 8$. Table~\ref{tab:lim} lists the single-knob limits of all
+twelve programs.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_rq3.pdf}
+\caption{RQ3: slowdown (\%) over the $(W,L)$ grid. Green outline: within the
+5\% budget. Each cell equals the sum of its row's $L=0$ cell and its column's
+$W=64$ cell to within 0.08 point.}
+\label{fig:rq3}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Single-knob limits for a 5\% slowdown budget (tested values:
+$L\in\{0,1,2,4,8,16\}$, $W\in\{64,32,16,8,4\}$)}
+\label{tab:lim}
+\footnotesize
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Program & Max.\ $L$ ($W{=}64$) & Min.\ $W$ ($L{=}0$) \\
+\midrule
+pchase & 0 cycles & 16\,B/cycle \\
+triadL2 & 1 cycle & 8\,B/cycle \\
+triadMem & 4 cycles & 8\,B/cycle \\
+canneal & 4 cycles & 4\,B/cycle \\
+qsort & 4 cycles & 4\,B/cycle \\
+streamcluster & 8 cycles & 4\,B/cycle \\
+fluidanimate & 16 cycles & 4\,B/cycle \\
+blackscholes, swaptions, & \multirow{2}{*}{16 cycles} & \multirow{2}{*}{4\,B/cycle} \\
+\quad dijkstra, sha, bitcount & & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Four and eight cores sharing one link}
+\label{sec:mcres}
+The single-core link is mostly idle, which is why lost width is cheap. To test
+whether this survives sharing, the model was extended to four and eight cores
+(Section~\ref{sec:mcmethod}). Fig.~\ref{fig:mc} and Table~\ref{tab:mc} summarize
+the results. The one-core runs on this topology reproduce the original results
+(e.g., \texttt{pchase}: 24.0-cycle miss latency, 7.7\% per added cycle, 19.1\%
+at $W=8$), so the extra on-die crossbar does not change the baseline.
+
+\textbf{Link traffic grows with the core count.} At full width the response
+direction of the link is busy 29.7\% of the time with four \texttt{pchase}
+copies (one core: 7.7\%), 22.1\% with four \texttt{triadL2} copies (5.7\%) and
+5.0\% with four \texttt{canneal} copies (1.2\%). These match the first-order
+estimate cores$\times$one-core utilization (30.8\%, 22.8\% and 4.8\%), and
+eight \texttt{canneal} copies keep the link 9.2\% busy against an estimate of
+9.6\%. The estimate
+follows from the utilization law of queueing theory~\cite{lazowska1984qsp}.
+For the link-hungry kernels, eight cores saturate the link: the response and request directions
+of the link stay at 40\% and 60\% busy for every $L$, the \texttt{pchase} miss
+latency is already 37.2 cycles at full width (one core: 24.0), and at
+$W\le 16$ the busy time settles at a fixed fraction (e.g., 81.8\% at $W=8$ for
+both four and eight cores), the sign of a saturated, queueing link.
+
+\textbf{Lost width hurts earlier as cores are added.} With four cores, width
+starts to matter at 16\,B/cycle: at $W=8$, \texttt{pchase} slows down by 43.7\%
+(one core: 19.1\%) and \texttt{triadL2} by 21.1\% (0.9\%). With eight cores the
+threshold moves to 32\,B/cycle: halving the link costs \texttt{pchase}
+3.5--11.0\% and \texttt{triadL2} 1.0--2.6\% (the two metrics below), and $W=16$
+costs 45--50\% and 42--43\%. The PARSEC application
+\texttt{canneal} remains tolerant even with eight cores: the link is only
+9.2\% busy at full width, every width down to 8\,B/cycle costs at most 2.1\%,
+and only $W=4$ crosses the budget (8.6\% with four cores, 11.8\% with eight).
+
+\textbf{Added latency matters less once the link queues.} With four cores, one
+repair cycle costs about as much as on one core (\texttt{triadL2}: 3.7, 8.6 and
+16.1\% for $L=1,2,4$; one core: 3.8, 7.5, 15.1\%; \texttt{canneal}: 1.1, 2.1 and
+7.0\%). \texttt{canneal} keeps paying about 1.2\% per cycle even with eight
+cores (0.5, 2.4 and 4.7\%), because its link is far from saturated. For the
+link-hungry kernels, eight cores lower the cost per cycle: \texttt{triadL2} pays 1.9,
+5.5 and 10.0\% (2.5\% per cycle instead of 3.8\%), and for \texttt{pchase} the
+miss latency does not change at all with $L$ (37.2--37.6 cycles), because the
+extra crossing time is absorbed by the queue in front of the saturated link.
+
+\textbf{Measurement noise.} With short windows, the copies progress unevenly
+under arbitration, so a few \texttt{pchase} points depend on the metric: the
+time for core~0 to commit its window (used in Fig.~\ref{fig:mc}) or the total
+throughput of all cores. Table~\ref{tab:mc} gives both. For \texttt{triadL2}
+and \texttt{canneal} they agree closely (within 6 points even where the
+slowdown exceeds 100\%). For \texttt{pchase} they differ by up to 26 points at
+the largest slowdowns and even in sign at four cores with $W=16$ and at small
+$L$. The conclusions above rely only on effects that both metrics show, and on
+the miss latency and link utilization, which do not depend on this choice.
+
+
+\section{Discussion}
+\textbf{Implications for repair design.} For one to four cores, repair latency
+is far more expensive than lost bandwidth. A repair scheme for such a
+CPU--cache link should be designed so that rerouting adds no cycle to the link
+path, for
+example by keeping the shift multiplexers within the existing timing slack.
+If a repair must add a cycle, disabling the damaged lane group is cheaper:
+losing three groups costs nothing measurable, while one cycle costs up to
+7.7\%. The quantization of line transfers also means that a modest loss of
+lanes is free until a beat boundary is crossed, so a scheme that preserves
+$W\ge32$ is as good as one that preserves the full width.
+
+\textbf{Effect of sharing.} The multi-core results qualify the single-core
+guidance. Up to four cores, the typical cluster outcome stays almost free
+because a 64-byte line needs two beats at any width from 32 to 63\,B/cycle,
+and a repair cycle still costs as much as on one core, so minimizing repair
+latency remains the priority. With eight cores the link saturates; then width,
+not latency, sets performance, halving the link costs up to 11\%, and spare
+lanes that \emph{recover} width, such as cluster-aware repair chains like
+DART~\cite{bhoumik2026dart}, become worth a cycle of delay. A repair scheme
+should therefore be chosen for the number of cores that share the link: few
+cores favor zero-delay repair or disabling groups; many cores favor keeping
+every lane. How many cores is ``many'' depends on the workload: the
+PARSEC application \texttt{canneal} loads the link so lightly that even eight
+copies leave it 91\% idle and keep the single-core ranking.
+
+\textbf{Threats to validity.} The core is not calibrated to a product, so I
+report relative slowdowns, not absolute times. The measured windows are short
+(0.8--10\,M instructions per program), and PARSEC runs single-threaded with two
+substituted inputs. The multi-core experiment runs identical copies of three
+programs on each core, not multithreaded code, and with short windows
+arbitration makes some \texttt{pchase} points depend on the metric
+(Section~\ref{sec:mcres}). The fault parameters ($p$, cluster size and rate) and the
+UCIe-like repair rule are placeholders; the method accepts any rule, and the
+conclusion depends only on whether a fault ends as added latency or as lost
+width. The link model omits physical-layer effects such as error correction
+and retransmission~\cite{aligholipour2026dice}, and the healthy crossing delay
+of three cycles is an assumption; because results are relative to the healthy
+chiplet, it shifts the baseline but not the per-cycle costs.
+
+\section{Conclusion and Future Work}
+This project measured how die-to-die link faults and their repair affect a
+CPU--cache chiplet. Repair latency costs up to 7.7\% per added cycle and is
+linear in the delay; lost width costs less than 0.7\% at half width and matters
+only below 16\,B/cycle for one core. Representative clustered defects, which
+spare-based repair cannot fix, therefore cost almost nothing, whereas repaired
+random faults pay the full latency cost, and the two costs add. The resulting
+guidance is that repair should add zero cycles, and that, for a single core,
+fewer lanes are better than slower lanes. Sharing the link moves this
+balance: with four cores, traffic grows about fourfold and links of 16\,B/cycle
+or less become costly while the common cluster outcomes still cost at most
+1.3\%; with eight cores the link saturates for link-hungry code, width loss
+costs up to 11\% at half width, and latency matters less, while a realistic
+PARSEC application still tolerates narrow links. Future work will use
+measured defect maps and repair delays from an RTL implementation of
+DART~\cite{bhoumik2026dart}, run multithreaded PARSEC with more cores in
+full-system mode, and model links to memory and between compute chiplets.
+
+{\footnotesize
+\begin{thebibliography}{10}
+
+\bibitem{wuu2022vcache}
+J.~Wuu \emph{et~al.}, ``3D V-Cache: The implementation of a hybrid-bonded 64MB
+stacked cache for a 7nm x86-64 CPU,'' in \emph{Proc. IEEE Int. Solid-State
+Circuits Conf. (ISSCC)}, 2022.
+
+\bibitem{bhoumik2026dart}
+P.~Bhoumik, Z.~Chen, P.~Gupta, and K.~Chakrabarty, ``DART: Dynamic repair for
+interconnect fault tolerance in hybrid bonding,'' in \emph{Proc. IEEE 44th VLSI
+Test Symp. (VTS)}, 2026, doi: 10.1109/VTS69484.2026.11563352.
+
+\bibitem{chen2025yap}
+Z.~Chen and P.~Gupta, ``YAP+: Pad-layout-aware yield modeling and simulation
+for hybrid bonding,'' arXiv:2511.05506, 2025.
+
+\bibitem{sharma2022ucie}
+D.~D. Sharma \emph{et~al.}, ``Universal chiplet interconnect express (UCIe): An
+open industry standard for innovations with chiplets at package level,''
+\emph{IEEE Trans. Compon., Packag., Manuf. Technol.}, vol.~12, no.~9,
+pp. 1423--1431, 2022.
+
+\bibitem{chen2019afts}
+S.~Chen, Q.~Xu, and B.~Yu, ``Adaptive 3D-IC TSV fault tolerance structure
+generation,'' \emph{IEEE Trans. Computer-Aided Design}, vol.~38, no.~5,
+pp. 949--960, 2019.
+
+\bibitem{aligholipour2026dice}
+R.~Aligholipour, S.~Kaxiras, and Y.~Yao, ``DICE: Detailed inter-chiplet
+end-to-end PHY modeling for accurate chiplet simulation,'' arXiv:2607.24221,
+2026.
+
+\bibitem{chen2025yapdac}
+Z.~Chen and P.~Gupta, ``YAP: Yield modeling and simulation for advanced
+packaging,'' in \emph{Proc. 62nd ACM/IEEE Design Automation Conf. (DAC)},
+2025, pp. 1--7.
+
+\bibitem{lowepower2020gem5}
+J.~Lowe-Power \emph{et~al.}, ``The gem5 simulator: Version 20.0+,''
+arXiv:2007.03152, 2020.
+
+\bibitem{bienia2008parsec}
+C.~Bienia, S.~Kumar, J.~P. Singh, and K.~Li, ``The PARSEC benchmark suite:
+Characterization and architectural implications,'' in \emph{Proc. 17th Int.
+Conf. Parallel Architectures and Compilation Techniques (PACT)}, 2008,
+pp. 72--81.
+
+\bibitem{lazowska1984qsp}
+E.~D. Lazowska, J.~Zahorjan, G.~S. Graham, and K.~C. Sevcik,
+\emph{Quantitative System Performance: Computer System Analysis Using
+Queueing Network Models}. Prentice-Hall, 1984.
+
+\bibitem{guthaus2001mibench}
+M.~R. Guthaus \emph{et~al.}, ``MiBench: A free, commercially representative
+embedded benchmark suite,'' in \emph{Proc. IEEE 4th Annual Workshop on Workload
+Characterization (WWC-4)}, 2001.
+
+\bibitem{mccalpin1995stream}
+J.~D. McCalpin, ``Memory bandwidth and machine balance in current high
+performance computers,'' \emph{IEEE Computer Society Technical Committee on
+Computer Architecture (TCCA) Newsletter}, Dec. 1995.
+
+\end{thebibliography}}
+
+\end{document}
